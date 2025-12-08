@@ -1,0 +1,10 @@
+fastapi~=0.124.0
+uvicorn[standard]~=0.38.0
+pydantic~=2.12.5
+python-multipart
+asyncpg
+sqlalchemy
+sqlmodel
+starlette~=0.50.0
+httpx~=0.28.1
+minio~=7.2.20
