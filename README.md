@@ -122,3 +122,53 @@ MINIO_SECURE=false
 MINIO_BUCKET=appbucket
 REDIS_URL=redis://redis:6379/0
 LOG_LEVEL=info
+```
+
+---
+
+## 📝 Postmortem
+
+During the development of the **Storage Service (STR)** several challenges and trade‑offs emerged.  
+This section documents the difficulties encountered, known technical debt, limitations, advantages, migration issues, and the solutions adopted.
+
+### Difficulties Encountered
+- **MinIO SDK Usage:** Initial attempts to upload files passed raw `bytes` to `put_object`, which requires a file‑like object with `.read()`.  
+  *Solution:* Wrapped data in `io.BytesIO` to satisfy the SDK requirements.
+- **File Content Representation:** Direct binary payloads in JSON caused serialization issues.  
+  *Solution:* Adopted base64 encoding (`content_b64`) for file content in API requests/responses.
+- **Metadata Handling:** Needed to propagate `chat_id` and `filename` without creating coupling with REG.  
+  *Solution:* Stored both as user metadata in MinIO objects (`x-amz-meta-*`) and in Postgres logs.
+- **Bucket Initialization:** Ensuring the bucket existed at startup required explicit checks.  
+  *Solution:* Added `ensure_bucket()` logic in service lifespan.
+
+### Known Technical Debt
+- **Migrations:** As with REG, Alembic integration was disabled due to async engine issues. Schema creation relies on `Base.metadata.create_all`.  
+- **Error Handling:** Current implementation raises generic exceptions on MinIO failures; structured error codes and retries are deferred.  
+- **Testing:** Unit and integration tests are minimal due to time constraints.  
+- **Observability:** Limited metrics and tracing; only basic logging is implemented.
+
+### Limitations
+- **Schema Evolution:** Without Alembic, schema changes require manual intervention.  
+- **File Size Constraints:** Base64 encoding increases payload size (~33% overhead). Suitable for small/medium files, but not optimal for large uploads.  
+- **Streaming:** Current implementation loads entire file into memory; streaming support is deferred.  
+- **Security:** Authentication relies on static MinIO credentials; rotation and secret management are not yet integrated.
+
+### Advantages
+- **Clear Boundaries:** STR strictly manages binary storage, ensuring separation of concerns.  
+- **Compliance:** Architecture adheres to defined flows and boundaries (no direct REG communication, BE orchestrator).  
+- **Auditability:** Uploads are logged in Postgres with `chat_id`, `filename`, and `object_key`.  
+- **Simplicity:** Minimal, copy‑paste ready solution that is easy to understand and extend.  
+- **Metadata Propagation:** `filename` and `chat_id` preserved in MinIO metadata for correlation.
+
+### Migration Issues
+- **Alembic Async Support:** Attempted integration with async engines caused deadlocks and timeouts.  
+- **Fallback Strategy:** Adopted `Base.metadata.create_all` for deterministic schema creation during startup.  
+- **Future Plan:** Re‑enable Alembic migrations once async support stabilizes or switch to sync migrations for production.
+
+### Solutions Found
+- **MinIO Uploads:** Corrected usage of `put_object` with `io.BytesIO`.  
+- **Base64 Payloads:** Ensured JSON‑friendly file transfer.  
+- **Metadata Storage:** Preserved `chat_id` and `filename` in both MinIO and DB logs.  
+- **Bucket Management:** Added startup logic to verify and create bucket if missing.  
+- **Health Checks:** Implemented `/health` endpoint verifying DB, Redis, and MinIO connectivity.  
+- **Minimal Compliance:** Delivered a solution that is compliant, auditable, and ready for orchestration by BE, while deferring advanced features to future iterations.
