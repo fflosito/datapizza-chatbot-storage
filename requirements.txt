@@ -3,8 +3,10 @@ uvicorn[standard]~=0.38.0
 pydantic~=2.12.5
 python-multipart
 asyncpg
-sqlalchemy
+sqlalchemy~=2.0.44
 sqlmodel
 starlette~=0.50.0
 httpx~=0.28.1
 minio~=7.2.20
+redis~=7.1.0
+aiohttp~=3.13.2

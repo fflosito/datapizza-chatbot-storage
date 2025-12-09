@@ -1,6 +1,7 @@
 import os
 from pathlib import Path
-from pydantic.v1 import BaseSettings, AnyUrl, Field
+
+from pydantic.v1 import BaseSettings, Field
 
 ROOT = Path(__file__).resolve().parents[2]
 _env_file = os.getenv("env_file")
@@ -20,11 +21,16 @@ class Settings(BaseSettings):
     PORT: int = Field(8000, env="PORT")
     WORKERS: int = Field(1, env="WORKERS")
     UVICORN_RELOAD: bool = Field(False, env="UVICORN_RELOAD")
-    MINIO_ENDPOINT: str = Field(default="minio:9000", env="MINIO_ENDPOINT")
-    MINIO_ACCESS_KEY: str = Field(default="minio", env="MINIO_ACCESS_KEY")
-    MINIO_SECRET_KEY: str = Field(default="minio123", env="MINIO_SECRET_KEY")
-    MINIO_SECURE: bool = Field(default=False, env="MINIO_SECURE")
-    REDIS_URL: str = Field("redis://redis:6379/0", env="REDIS_URL")
+    BASE_DATABASE_URL: str = Field(
+        "postgresql+asyncpg://user:password@localhost:5432/appdb",
+        env="BASE_DATABASE_URL"
+    )
+    MINIO_ENDPOINT: str = Field("localhost:9000", env="MINIO_ENDPOINT")
+    MINIO_ACCESS_KEY: str = Field("minio", env="MINIO_ACCESS_KEY")
+    MINIO_SECRET_KEY: str = Field("minio123", env="MINIO_SECRET_KEY")
+    MINIO_SECURE: bool = Field(False, env="MINIO_SECURE")
+    MINIO_BUCKET: str = Field("appbucket", env="MINIO_BUCKET")
+    REDIS_URL: str = Field("redis://localhost:6379/0", env="REDIS_URL")
     LOG_LEVEL: str = Field("debug", env="LOG_LEVEL")
 
     class Config:

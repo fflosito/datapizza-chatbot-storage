@@ -1,15 +1,19 @@
-import io
 import logging
-import uuid
 from contextlib import asynccontextmanager
 from logging.config import dictConfig
 
-from fastapi import FastAPI, UploadFile, File, HTTPException
-from fastapi.responses import JSONResponse, StreamingResponse
+import redis.asyncio as aioredis
+from app.service.storage_service import StorageService
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 from minio import Minio
-from minio.error import S3Error
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import create_async_engine, AsyncEngine
 
+from app.api.v1.routes import router as api_router
 from app.core.config import settings
+from app.entity.base_orm import Base
+from app.repository.storage_repository import StorageRepository
 
 LOG_CONFIG = {
     "version": 1,
@@ -24,79 +28,84 @@ logger = logging.getLogger(settings.APP_NAME)
 
 @asynccontextmanager
 async def lifespan(ls_app: FastAPI):
-    logger.info("Storage lifespan startup: init MinIO client")
     ls_app.state._clients = {}
-    # Create MinIO client (synchronous SDK)
-    client = Minio(
-        settings.MINIO_ENDPOINT,
-        access_key=settings.MINIO_ACCESS_KEY,
-        secret_key=settings.MINIO_SECRET_KEY,
-        secure=settings.MINIO_SECURE,
-    )
-    ls_app.state._clients["minio"] = client
-    # Ensure bucket exists for C-1
-    bucket = "datapizza"
+
+    # DB init
     try:
-        if not client.bucket_exists(bucket):
-            client.make_bucket(bucket)
+        logger.info("STR: db engine initialization")
+        engine: AsyncEngine = create_async_engine(settings.BASE_DATABASE_URL, future=True)
+        ls_app.state._clients["db_engine"] = engine
+        # Health check
+        async with engine.connect() as conn:
+            await conn.execute(text("SELECT 1"))
+        logger.info("STR: db engine reachable")
+        # Creating schema
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        logger.info(": schema created")
+        logger.info("STR: db engine initialized")
     except Exception as e:
-        logger.warning("MinIO bucket check/create failed: %s", e)
+        logger.error("STR: db init failed: %s", e)
+        ls_app.state._clients["db_engine"] = None
+
+    # Redis init
+    try:
+        logger.info("STR: redis client initialization")
+        ls_app.state._clients["redis"] = aioredis.from_url(settings.REDIS_URL)
+        logger.info("STR: redis client initialized")
+    except Exception as e:
+        logger.warning("STR: redis init failed: %s", e)
+        ls_app.state._clients["redis"] = None
+
+    # MinIO init + bucket ensure
+    try:
+        minio_client = Minio(
+            endpoint=settings.MINIO_ENDPOINT,
+            access_key=settings.MINIO_ACCESS_KEY,
+            secret_key=settings.MINIO_SECRET_KEY,
+            secure=settings.MINIO_SECURE,
+        )
+        ls_app.state._clients["minio"] = minio_client
+        ls_app.state._clients["minio_bucket"] = settings.MINIO_BUCKET
+        # ensure bucket exists
+        repo = StorageRepository(ls_app.state._clients["db_engine"]) if ls_app.state._clients["db_engine"] else None
+        service = StorageService(repo, minio_client, settings.MINIO_BUCKET)
+        await service.ensure_bucket()
+        logger.info("STR: minio client initialized and bucket ensured")
+    except Exception as e:
+        logger.error("STR: minio init failed: %s", e)
+        ls_app.state._clients["minio"] = None
+        ls_app.state._clients["minio_bucket"] = None
+
     try:
         yield
     finally:
-        logger.info("Storage lifespan shutdown: nothing to close for MinIO sync client")
+        # close redis
+        redis_client = ls_app.state._clients.get("redis")
+        if redis_client:
+            try:
+                await redis_client.close()
+                await redis_client.connection_pool.disconnect()
+            except Exception:
+                pass
+        # dispose db
+        engine = ls_app.state._clients.get("db_engine")
+        if engine:
+            await engine.dispose()
+        logger.info("STR shutdown: clients closed")
 
 
 def create_app() -> FastAPI:
-    ca_app = FastAPI(title=settings.APP_NAME, lifespan=lifespan)
-
-    @ca_app.get("/health", response_class=JSONResponse)
-    async def health():
-        client: Minio = ca_app.state._clients.get("minio")
-        try:
-            # list buckets as health check
-            _ = client.list_buckets()
-            return JSONResponse(content={"status": {"app": "ok", "minio": "ok"}})
-        except Exception:
-            return JSONResponse(content={"status": {"app": "ok", "minio": "fail"}})
-
-    @ca_app.post("/objects")
-    async def upload_object(name: str = "unnamed", file: UploadFile = File(...)):
-        client: Minio = ca_app.state._clients.get("minio")
-        if not client:
-            raise HTTPException(status_code=500, detail="MinIO client not initialized")
-        object_id = str(uuid.uuid4())
-        bucket = "datapizza"
-        data = await file.read()
-        try:
-            client.put_object(bucket, object_id, io.BytesIO(data), length=len(data), content_type=file.content_type)
-            return {"object_id": object_id, "bucket": bucket, "name": name}
-        except S3Error as e:
-            logger.error("MinIO put_object failed: %s", e)
-            raise HTTPException(status_code=502, detail="MinIO upload failed")
-
-    @ca_app.get("/objects/{object_id}")
-    async def get_object(object_id: str):
-        client: Minio = ca_app.state._clients.get("minio")
-        bucket = "datapizza"
-        try:
-            response = client.get_object(bucket, object_id)
-            data = response.read()
-            return StreamingResponse(io.BytesIO(data), media_type="application/octet-stream")
-        except S3Error:
-            raise HTTPException(status_code=404, detail="Object not found")
-
-    @ca_app.delete("/objects/{object_id}")
-    async def delete_object(object_id: str):
-        client: Minio = ca_app.state._clients.get("minio")
-        bucket = "datapizza"
-        try:
-            client.remove_object(bucket, object_id)
-            return {"deleted": object_id}
-        except S3Error:
-            raise HTTPException(status_code=404, detail="Object not found")
-
-    return ca_app
+    app = FastAPI(title=settings.APP_NAME, lifespan=lifespan)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"] if settings.ENV != "production" else [],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+    app.include_router(api_router, prefix="/api/v1")
+    return app
 
 
 app = create_app()
